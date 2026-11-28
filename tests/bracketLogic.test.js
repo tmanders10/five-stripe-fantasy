@@ -23,6 +23,8 @@ import {
   computeBracketCascade,
   computeCSFUpdates,
   calcUserPickProgress,
+  getLockedUserPicks,
+  groupPicksByTeam,
 } from "../src/bracketLogic.js";
 
 // ── 1. TOURNAMENT STRUCTURE & DATA INTEGRITY ─────────────────────────────────
@@ -589,4 +591,188 @@ describe("User pick completeness reporting (calcUserPickProgress)", () => {
     assert.equal(complete.stage2.championPick, "Vancouver Whitecaps");
   });
 });
+
+// ── 7. LOCKED PICKS INSPECTOR (LEADERBOARD DRILL-DOWN) ───────────────────────
+describe("Locked picks inspector (getLockedUserPicks)", () => {
+  const sampleMatchPicks = [
+    { match_id: "WC_E", pick: "team1" },       // Orlando City
+    { match_id: "WC_W", pick: "team2" },       // Real Salt Lake
+    { match_id: "E_S2_G1", pick: "team1" },    // Inter Miami
+    { match_id: "E_S2_G2", pick: "team2" },    // Inter Miami (2-0 sweep)
+  ];
+  const sampleGroupPicks = [
+    { group_code: "E_S2", first_place: "Inter Miami", second_place: "2-0" },
+  ];
+  const sampleStage2Picks = [
+    { slot_id: "CSF_1", round: "CSF", picked_team: "Nashville SC" },
+    { slot_id: "CSF_2", round: "CSF", picked_team: "Inter Miami" },
+    { slot_id: "CF_1", round: "CF", picked_team: "Inter Miami" },
+    { slot_id: "CUP_1", round: "CUP", picked_team: "Inter Miami" },
+  ];
+
+  it("hides all picks when neither stage is locked and no official results exist", () => {
+    const out = getLockedUserPicks({
+      userMatchPicks: sampleMatchPicks,
+      userGroupPicks: sampleGroupPicks,
+      userStage2Picks: sampleStage2Picks,
+      matchResults: [],
+      standings: [],
+      stage1Locked: false,
+      stage2Locked: false,
+    });
+    assert.equal(out.hasAnyLocked, false);
+    assert.equal(out.stage1.hasAnyLocked, false);
+    assert.equal(out.stage1.wildCards.length, 0);
+    assert.equal(out.stage1.series.length, 0);
+    assert.equal(out.stage2.hasAnyLocked, false);
+    assert.equal(out.stage2.rounds.length, 0);
+  });
+
+  it("reveals only finalized matches when stages are still open", () => {
+    const out = getLockedUserPicks({
+      userMatchPicks: sampleMatchPicks,
+      userGroupPicks: sampleGroupPicks,
+      userStage2Picks: sampleStage2Picks,
+      matchResults: [
+        { match_id: "WC_E", stage: "group", result: "team1" },
+        { match_id: "E_S2_G1", stage: "group", result: "team2" },
+        { match_id: "CSF_1", stage: "CSF", team1: "Nashville SC", team2: "Chicago Fire", result: "team1" },
+        { match_id: "CSF_2", stage: "CSF", team1: "Inter Miami", team2: "New England Revolution", result: null },
+      ],
+      standings: [],
+      stage1Locked: false,
+      stage2Locked: false,
+    });
+
+    assert.equal(out.hasAnyLocked, true);
+    // Only WC_E shown, WC_W stays hidden
+    assert.equal(out.stage1.wildCards.length, 1);
+    assert.equal(out.stage1.wildCards[0].matchId, "WC_E");
+    assert.equal(out.stage1.wildCards[0].pickedTeam, "Orlando City");
+    assert.equal(out.stage1.wildCards[0].isCorrect, true);
+    assert.equal(out.stage1.wildCards[0].ptsEarned, 3);
+
+    // Only E_S2_G1 shown; series prediction stays hidden until series clinches or Stage 1 locks
+    assert.equal(out.stage1.series.length, 1);
+    assert.equal(out.stage1.series[0].seriesId, "E_S2");
+    assert.equal(out.stage1.series[0].seriesLocked, false);
+    assert.equal(out.stage1.series[0].predictedWinner, null);
+    assert.equal(out.stage1.series[0].games.length, 1);
+    assert.equal(out.stage1.series[0].games[0].matchId, "E_S2_G1");
+    assert.equal(out.stage1.series[0].games[0].isCorrect, false);
+    assert.equal(out.stage1.series[0].games[0].actualWinner, "Columbus Crew");
+
+    // Stage 2: only CSF_1 (which has a result) is revealed; CSF_2, CF_1, CUP_1 remain hidden
+    assert.equal(out.stage2.hasAnyLocked, true);
+    assert.equal(out.stage2.rounds.length, 1);
+    assert.equal(out.stage2.rounds[0].slots.length, 1);
+    assert.equal(out.stage2.rounds[0].slots[0].slotId, "CSF_1");
+    assert.equal(out.stage2.rounds[0].slots[0].isCorrect, true);
+    assert.equal(out.stage2.rounds[0].slots[0].ptsEarned, 4);
+  });
+
+  it("reveals all Stage 1 picks (marking 2-0 sweep G3 skipped) when Stage 1 locks while keeping Stage 2 hidden", () => {
+    const out = getLockedUserPicks({
+      userMatchPicks: sampleMatchPicks,
+      userGroupPicks: sampleGroupPicks,
+      userStage2Picks: sampleStage2Picks,
+      matchResults: [{ match_id: "E_S2_G1", stage: "group", result: "team1" }],
+      standings: [{ group_code: "E_S2", first_place: "Inter Miami", second_place: "2-0" }],
+      stage1Locked: true,
+      stage2Locked: false,
+    });
+
+    assert.equal(out.stage1.stageLocked, true);
+    assert.equal(out.stage1.wildCards.length, 2);
+    assert.equal(out.stage1.series.length, 8);
+    const eS2 = out.stage1.series.find((s) => s.seriesId === "E_S2");
+    assert.equal(eS2.predictedWinner, "Inter Miami");
+    assert.equal(eS2.predictedLength, "2-0");
+    assert.equal(eS2.winnerCorrect, true);
+    assert.equal(eS2.lengthCorrect, true);
+    assert.equal(eS2.seriesPtsEarned, 4);
+    assert.equal(eS2.games.find((g) => g.gameNum === 3).skippedSweep, true);
+
+    assert.equal(out.stage2.hasAnyLocked, false);
+  });
+
+  it("reveals all 7 Stage 2 bracket slots when Stage 2 locks", () => {
+    const out = getLockedUserPicks({
+      userMatchPicks: [],
+      userGroupPicks: [],
+      userStage2Picks: sampleStage2Picks,
+      matchResults: [
+        { match_id: "CSF_1", stage: "CSF", team1: "Nashville SC", team2: "Chicago Fire", result: "team2" },
+        { match_id: "CSF_2", stage: "CSF", team1: "Inter Miami", team2: "New England Revolution", result: "team1" },
+        { match_id: "CSF_3", stage: "CSF", team1: "Vancouver Whitecaps", team2: "San Jose Earthquakes", result: null },
+        { match_id: "CSF_4", stage: "CSF", team1: "FC Dallas", team2: "St. Louis CITY SC", result: null },
+      ],
+      standings: [],
+      stage1Locked: false,
+      stage2Locked: true,
+    });
+
+    assert.equal(out.stage2.stageLocked, true);
+    assert.equal(out.stage2.rounds.length, 3);
+    const allSlots = out.stage2.rounds.flatMap((r) => r.slots);
+    assert.equal(allSlots.length, 7);
+    const csf1 = allSlots.find((s) => s.slotId === "CSF_1");
+    assert.equal(csf1.pickedTeam, "Nashville SC");
+    assert.equal(csf1.isCorrect, false);
+    assert.equal(csf1.actualWinner, "Chicago Fire");
+    const cup = allSlots.find((s) => s.slotId === "CUP_1");
+    assert.equal(cup.pickedTeam, "Inter Miami");
+    assert.equal(cup.hasResult, false);
+  });
+});
+
+// ── 8. INSIGHTS MATCH PICK BREAKDOWN (groupPicksByTeam) ──────────────────────
+describe("Insights match pick breakdown (groupPicksByTeam)", () => {
+  const roster = [
+    { id: "u1", display_name: "Todd" },
+    { id: "u2", display_name: "Alice" },
+    { id: "u3", display_name: "Bob" },
+    { id: "u4", display_name: "Zoe" },
+  ];
+
+  it("groups players by picked team, sorts teams by votes and players alphabetically, and tracks missing players", () => {
+    const out = groupPicksByTeam({
+      picks: [
+        { user_id: "u1", first_place: "Inter Miami", second_place: "2-0" },
+        { user_id: "u2", first_place: "Inter Miami", second_place: "2-1" },
+        { user_id: "u3", first_place: "Columbus Crew", second_place: "2-1" },
+        { user_id: "outsider", first_place: "Columbus Crew", second_place: "2-0" },
+      ],
+      profiles: roster,
+      resolvePick: (p) => (p.first_place ? { team: p.first_place, detail: p.second_place } : null),
+    });
+
+    assert.equal(out.totalPicks, 3);
+    assert.equal(out.teams.length, 2);
+    assert.equal(out.teams[0].team, "Inter Miami");
+    assert.equal(out.teams[0].count, 2);
+    assert.equal(out.teams[0].pct, 67);
+    assert.deepEqual(
+      out.teams[0].players.map((p) => [p.displayName, p.detail]),
+      [["Alice", "2-1"], ["Todd", "2-0"]]
+    );
+    assert.equal(out.teams[1].team, "Columbus Crew");
+    assert.equal(out.teams[1].count, 1);
+    assert.equal(out.teams[1].pct, 33);
+    assert.deepEqual(out.noPickPlayers, [{ userId: "u4", displayName: "Zoe" }]);
+  });
+
+  it("handles empty picks cleanly and lists all roster players as no-pick", () => {
+    const out = groupPicksByTeam({
+      picks: [],
+      profiles: roster,
+      resolvePick: (p) => ({ team: p.picked_team }),
+    });
+    assert.equal(out.totalPicks, 0);
+    assert.equal(out.teams.length, 0);
+    assert.equal(out.noPickPlayers.length, 4);
+    assert.deepEqual(out.noPickPlayers.map((p) => p.displayName), ["Alice", "Bob", "Todd", "Zoe"]);
+  });
+});
+
 

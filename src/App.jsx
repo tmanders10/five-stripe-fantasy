@@ -1,6 +1,6 @@
 import { useState, useEffect, useMemo } from "react";
 import { createClient } from "@supabase/supabase-js";
-import { Trophy, Target, Zap, Award, BarChart3, CheckCircle2, Calendar, Lock, GitMerge, BookOpen, Shield, LogOut, Menu, X, Users, Settings, RefreshCw } from "lucide-react";
+import { Trophy, Target, Zap, Award, BarChart3, CheckCircle2, Calendar, Lock, GitMerge, BookOpen, Shield, LogOut, Menu, X, Users, Settings, RefreshCw, ChevronRight } from "lucide-react";
 import {
   SCORING_RULES,
   WILD_CARDS,
@@ -21,6 +21,8 @@ import {
   computeBracketCascade,
   computeCSFUpdates,
   calcUserPickProgress,
+  getLockedUserPicks,
+  groupPicksByTeam,
 } from "./bracketLogic.js";
 
 function useIsMobile() {
@@ -230,6 +232,12 @@ function GlobalStyles() {
     <style>{`
       *, *::before, *::after { box-sizing: border-box; }
       html, body, #root { width: 100%; max-width: 100%; overflow-x: clip; margin: 0; padding: 0; }
+      .fsf-clickable-row { cursor: pointer; transition: background 0.14s ease; }
+      .fsf-clickable-row:hover { background: rgba(232, 147, 106, 0.14) !important; }
+      .fsf-clickable-row:focus-visible { outline: 2px solid #E8936A; outline-offset: -2px; }
+      .fsf-clickable-card { cursor: pointer; transition: border-color 0.14s ease, box-shadow 0.14s ease, background 0.14s ease; }
+      .fsf-clickable-card:hover { border-color: #E8936A !important; box-shadow: 0 4px 12px rgba(232, 147, 106, 0.18) !important; background: #fffdfb !important; }
+      .fsf-clickable-card:focus-visible { outline: 2px solid #E8936A; outline-offset: 2px; }
     `}</style>
   );
 }
@@ -1321,10 +1329,402 @@ function Stage2Picks({ userId, locked, stage2Open, knockoutBracket, koResultsCac
   );
 }
 
-// ── 9. LEADERBOARD ───────────────────────────────────────────────────────────
-function Leaderboard({ currentUserId, leagueId, leagueName, isAdmin, resultsVersion }) {
+// ── 9. LEADERBOARD & LOCKED PICKS MODAL ──────────────────────────────────────
+function PlayerPicksModal({
+  player,
+  isSelf,
+  lockedData,
+  onClose,
+}) {
+  const isMobile = useIsMobile();
+  const [activeTab, setActiveTab] = useState(() => {
+    if (lockedData.stage2.stageLocked) return "stage2";
+    if (!lockedData.stage1.hasAnyLocked && lockedData.stage2.hasAnyLocked) return "stage2";
+    return "stage1";
+  });
+
+  useEffect(() => {
+    const onKey = (e) => {
+      if (e.key === "Escape") onClose();
+    };
+    window.addEventListener("keydown", onKey);
+    return () => window.removeEventListener("keydown", onKey);
+  }, [onClose]);
+
+  const renderTeamPill = (team, { isCorrect = false, isWrong = false } = {}) => {
+    if (!team) {
+      return <span style={{ fontSize: "12.5px", color: C.textMuted, fontStyle: "italic" }}>No pick</span>;
+    }
+    const meta = TEAM_META[team];
+    return (
+      <span style={{
+        display: "inline-flex",
+        alignItems: "center",
+        gap: "6px",
+        padding: "4px 9px",
+        borderRadius: "7px",
+        background: isCorrect ? "rgba(29,158,117,0.10)" : isWrong ? "rgba(220,38,38,0.06)" : C.white,
+        border: `1.5px solid ${isCorrect ? C.green : isWrong ? "#fca5a5" : (meta?.border || C.border)}`,
+        fontSize: "12.5px",
+        fontWeight: 700,
+        color: isWrong ? C.textMuted : C.text,
+        textDecoration: isWrong ? "line-through" : "none",
+        maxWidth: "100%",
+      }}>
+        {meta?.seed && (
+          <span style={{
+            fontSize: "10px", fontWeight: 800, padding: "1px 5px", borderRadius: "4px",
+            background: "#1a1a1a", color: "#fff", flexShrink: 0,
+          }}>
+            #{meta.seed}
+          </span>
+        )}
+        <span style={{ overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>{team}</span>
+      </span>
+    );
+  };
+
+  const renderResultBadge = ({ hasResult, isCorrect, ptsEarned, pickedTeam, actualWinner }) => {
+    if (!hasResult) {
+      return (
+        <span style={{
+          fontSize: "11px", fontWeight: 700, padding: "3px 9px", borderRadius: "999px",
+          background: "#f1f5f9", color: C.textMuted, whiteSpace: "nowrap", flexShrink: 0,
+        }}>
+          Locked · Pending
+        </span>
+      );
+    }
+    if (isCorrect) {
+      return (
+        <span style={{
+          fontSize: "11px", fontWeight: 800, padding: "3px 9px", borderRadius: "999px",
+          background: "rgba(29,158,117,0.14)", color: C.green, whiteSpace: "nowrap", flexShrink: 0,
+        }}>
+          ✓ +{ptsEarned} {ptsEarned === 1 ? "pt" : "pts"}
+        </span>
+      );
+    }
+    return (
+      <span style={{
+        fontSize: "11px", fontWeight: 700, padding: "3px 9px", borderRadius: "999px",
+        background: "rgba(220,38,38,0.08)", color: C.red, whiteSpace: "nowrap", flexShrink: 0,
+      }}>
+        {pickedTeam ? "✗ +0" : "No pick"} · Winner: {actualWinner}
+      </span>
+    );
+  };
+
+  const { stage1, stage2 } = lockedData;
+  const eastSeries = stage1.series.filter((s) => s.conf === "EAST");
+  const westSeries = stage1.series.filter((s) => s.conf === "WEST");
+
+  return (
+    <div
+      onClick={onClose}
+      style={{
+        position: "fixed",
+        inset: 0,
+        background: "rgba(0,0,0,0.68)",
+        overflowY: "auto",
+        zIndex: 250,
+        padding: isMobile ? "0.75rem" : "1.75rem 1rem",
+      }}
+    >
+      <div
+        onClick={(e) => e.stopPropagation()}
+        style={{
+          maxWidth: "820px",
+          margin: "0 auto",
+          background: C.bg,
+          borderRadius: "16px",
+          padding: isMobile ? "0.9rem" : "1.35rem",
+          boxShadow: "0 24px 60px rgba(0,0,0,0.42)",
+          border: `1px solid ${C.border}`,
+        }}
+      >
+        <PageBanner
+          icon={Trophy}
+          badge={`Rank #${player.rank} · Locked Picks`}
+          title={`${player.display_name || "Player"}${isSelf ? " (you)" : ""}`}
+          subtitle={`${player.total} pts total · ${player.s1score} Play-In / Conf QF · ${player.s2score} Final 8 · ${player.correctPicks} correct`}
+          rightSlot={
+            <button
+              type="button"
+              onClick={onClose}
+              style={{
+                display: "inline-flex", alignItems: "center", gap: "6px",
+                background: "rgba(255,255,255,0.14)", color: C.white,
+                border: "1px solid rgba(255,255,255,0.28)", borderRadius: "9px",
+                padding: "8px 14px", fontSize: "13px", fontWeight: 700, cursor: "pointer",
+              }}
+            >
+              <X size={15} />
+              <span>Close</span>
+            </button>
+          }
+        />
+
+        {/* Stage Tabs */}
+        <div style={{ display: "flex", gap: "8px", marginBottom: "1rem", flexWrap: "wrap" }}>
+          {[
+            { id: "stage1", label: "Play-In / Conf QF", Icon: Calendar, unlocked: !stage1.hasAnyLocked, lockedAll: stage1.stageLocked },
+            { id: "stage2", label: "Final 8 Bracket", Icon: GitMerge, unlocked: !stage2.hasAnyLocked, lockedAll: stage2.stageLocked },
+          ].map(({ id, label, Icon, unlocked, lockedAll }) => {
+            const active = activeTab === id;
+            return (
+              <button
+                key={id}
+                type="button"
+                onClick={() => setActiveTab(id)}
+                style={{
+                  ...styles.tab(active),
+                  flex: isMobile ? 1 : undefined,
+                  padding: isMobile ? "8px 12px" : "8px 16px",
+                  display: "inline-flex",
+                  alignItems: "center",
+                  justifyContent: "center",
+                  gap: "6px",
+                }}
+              >
+                <Icon size={14} color={active ? C.navy : C.textMuted} />
+                <span>{label}</span>
+                {lockedAll ? (
+                  <Lock size={12} color={active ? C.navy : C.green} />
+                ) : unlocked ? (
+                  <span style={{ fontSize: "11px", opacity: 0.7 }}>(Open)</span>
+                ) : null}
+              </button>
+            );
+          })}
+        </div>
+
+        {/* Stage 1 Content */}
+        {activeTab === "stage1" && (
+          !stage1.hasAnyLocked ? (
+            <div style={{ ...styles.card, borderTop: `4px solid ${C.navy}`, textAlign: "center", padding: "2.25rem 1.25rem", marginBottom: 0 }}>
+              <div style={{
+                width: "48px", height: "48px", borderRadius: "14px", background: `${C.navy}20`,
+                display: "inline-flex", alignItems: "center", justifyContent: "center", marginBottom: "0.7rem",
+              }}>
+                <Lock size={22} color={C.navyMid} />
+              </div>
+              <div style={{ fontSize: "16px", fontWeight: 800, marginBottom: "6px" }}>No Locked Stage 1 Picks Yet</div>
+              <p style={{ fontSize: "13.5px", color: C.textMuted, maxWidth: "440px", margin: "0 auto", lineHeight: 1.5 }}>
+                Picks remain hidden until their match finalizes or Stage 1 locks across the league.
+              </p>
+            </div>
+          ) : (
+            <div style={{ display: "flex", flexDirection: "column", gap: "1rem" }}>
+              {!stage1.stageLocked && (
+                <div style={{ ...styles.alert("warning"), marginBottom: 0 }}>
+                  Stage 1 is still open—showing only matches and series that have already finalized.
+                </div>
+              )}
+
+              {stage1.wildCards.length > 0 && (
+                <div style={{ ...styles.card, borderTop: `4px solid ${C.navy}`, marginBottom: 0 }}>
+                  <div style={styles.cardTitle}>
+                    <span>Wild Card Play-In</span>
+                    <span style={styles.badge(C.white, C.navy)}>+{SCORING_RULES.STAGE1.WILD_CARD_WIN} pts each</span>
+                  </div>
+                  <div style={{ display: "flex", flexDirection: "column", gap: "8px" }}>
+                    {stage1.wildCards.map((wc) => (
+                      <div key={wc.matchId} style={{
+                        padding: "10px 12px", background: C.white, borderRadius: "9px",
+                        border: `1px solid ${C.border}`,
+                        display: "flex",
+                        flexDirection: isMobile ? "column" : "row",
+                        justifyContent: "space-between",
+                        alignItems: isMobile ? "flex-start" : "center",
+                        gap: "8px",
+                      }}>
+                        <div style={{ minWidth: 0 }}>
+                          <div style={{ fontSize: "11px", fontWeight: 700, color: C.textMuted, marginBottom: "4px" }}>
+                            {wc.label} · {wc.t1} vs {wc.t2}
+                          </div>
+                          <div style={{ display: "flex", alignItems: "center", gap: "8px", flexWrap: "wrap" }}>
+                            <span style={{ fontSize: "12px", color: C.textMuted, fontWeight: 600 }}>Pick:</span>
+                            {renderTeamPill(wc.pickedTeam, { isCorrect: wc.isCorrect, isWrong: wc.hasResult && Boolean(wc.pickedTeam) && !wc.isCorrect })}
+                          </div>
+                        </div>
+                        {renderResultBadge(wc)}
+                      </div>
+                    ))}
+                  </div>
+                </div>
+              )}
+
+              {[
+                { title: "Eastern Conference — Round One Best-of-3", list: eastSeries, border: C.navyMid },
+                { title: "Western Conference — Round One Best-of-3", list: westSeries, border: C.navy },
+              ].filter((g) => g.list.length > 0).map(({ title, list, border }) => (
+                <div key={title} style={{ ...styles.card, borderTop: `4px solid ${border}`, marginBottom: 0 }}>
+                  <div style={styles.cardTitle}>{title}</div>
+                  <div style={{ display: "flex", flexDirection: "column", gap: "10px" }}>
+                    {list.map((s) => (
+                      <div key={s.seriesId} style={{
+                        padding: "10px 12px", background: C.white, borderRadius: "10px",
+                        border: `1px solid ${C.border}`,
+                      }}>
+                        <div style={{
+                          display: "flex", justifyContent: "space-between", alignItems: "center",
+                          flexWrap: "wrap", gap: "6px", marginBottom: "8px",
+                          paddingBottom: "8px", borderBottom: `1px solid ${C.border}`,
+                        }}>
+                          <div style={{ fontSize: "13px", fontWeight: 800, color: C.text }}>{s.label}</div>
+                          {s.seriesLocked && (
+                            <div style={{ display: "flex", alignItems: "center", gap: "6px", flexWrap: "wrap" }}>
+                              {s.predictedWinner ? (
+                                <span style={{
+                                  fontSize: "11.5px", fontWeight: 700, padding: "2px 9px", borderRadius: "999px",
+                                  background: s.hasSeriesResult
+                                    ? (s.winnerCorrect ? "rgba(29,158,117,0.14)" : "rgba(220,38,38,0.08)")
+                                    : `${C.navy}22`,
+                                  color: s.hasSeriesResult
+                                    ? (s.winnerCorrect ? C.green : C.red)
+                                    : C.text,
+                                }}>
+                                  Series Pick: {s.predictedWinner} ({s.predictedLength})
+                                  {s.hasSeriesResult && (
+                                    s.winnerCorrect
+                                      ? ` · ✓ +${s.seriesPtsEarned}`
+                                      : ` · ✗ Actual: ${s.actualWinner} (${s.actualLength})`
+                                  )}
+                                </span>
+                              ) : (
+                                <span style={{ fontSize: "11.5px", color: C.textMuted, fontStyle: "italic" }}>
+                                  No series pick
+                                  {s.hasSeriesResult ? ` · Actual: ${s.actualWinner} (${s.actualLength})` : ""}
+                                </span>
+                              )}
+                            </div>
+                          )}
+                        </div>
+
+                        <div style={{ display: "flex", flexDirection: "column", gap: "6px" }}>
+                          {s.games.map((g) => (
+                            <div key={g.matchId} style={{
+                              display: "flex",
+                              flexDirection: isMobile ? "column" : "row",
+                              justifyContent: "space-between",
+                              alignItems: isMobile ? "flex-start" : "center",
+                              gap: "6px",
+                              padding: "6px 8px",
+                              borderRadius: "7px",
+                              background: "#fcfaf8",
+                              border: "1px solid #eadfd5",
+                            }}>
+                              <div style={{ display: "flex", alignItems: "center", gap: "8px", flexWrap: "wrap", minWidth: 0 }}>
+                                <span style={{ fontSize: "11px", fontWeight: 800, color: C.textMuted, minWidth: "48px" }}>
+                                  Game {g.gameNum}
+                                </span>
+                                {g.skippedSweep ? (
+                                  <span style={{ fontSize: "12px", color: C.textMuted, fontStyle: "italic" }}>
+                                    Not needed (picked 2–0 sweep)
+                                  </span>
+                                ) : (
+                                  <>
+                                    {renderTeamPill(g.pickedTeam, { isCorrect: g.isCorrect, isWrong: g.hasResult && Boolean(g.pickedTeam) && !g.isCorrect })}
+                                    <span style={{ fontSize: "11.5px", color: C.textMuted }}>
+                                      ({g.t1} vs {g.t2})
+                                    </span>
+                                  </>
+                                )}
+                              </div>
+                              {!g.skippedSweep && renderResultBadge(g)}
+                            </div>
+                          ))}
+                        </div>
+                      </div>
+                    ))}
+                  </div>
+                </div>
+              ))}
+            </div>
+          )
+        )}
+
+        {/* Stage 2 Content */}
+        {activeTab === "stage2" && (
+          !stage2.hasAnyLocked ? (
+            <div style={{ ...styles.card, borderTop: `4px solid ${C.navyMid}`, textAlign: "center", padding: "2.25rem 1.25rem", marginBottom: 0 }}>
+              <div style={{
+                width: "48px", height: "48px", borderRadius: "14px", background: `${C.navy}20`,
+                display: "inline-flex", alignItems: "center", justifyContent: "center", marginBottom: "0.7rem",
+              }}>
+                <Lock size={22} color={C.navyMid} />
+              </div>
+              <div style={{ fontSize: "16px", fontWeight: 800, marginBottom: "6px" }}>No Locked Final 8 Picks Yet</div>
+              <p style={{ fontSize: "13.5px", color: C.textMuted, maxWidth: "440px", margin: "0 auto", lineHeight: 1.5 }}>
+                Final 8 Bracket picks remain hidden until Stage 2 locks or individual knockout matchups finalize.
+              </p>
+            </div>
+          ) : (
+            <div style={{ display: "flex", flexDirection: "column", gap: "1rem" }}>
+              {!stage2.stageLocked && (
+                <div style={{ ...styles.alert("warning"), marginBottom: 0 }}>
+                  Stage 2 is still open—showing only knockout matchups that have already finalized.
+                </div>
+              )}
+
+              {stage2.rounds.map(({ round, label, points, slots }) => {
+                const accent = round === "CUP" ? "#d97706" : round === "CF" ? C.navyMid : C.navy;
+                return (
+                  <div key={round} style={{ ...styles.card, borderTop: `4px solid ${accent}`, marginBottom: 0 }}>
+                    <div style={styles.cardTitle}>
+                      <span>{label}</span>
+                      <span style={styles.badge(C.white, accent)}>+{points} pts each</span>
+                    </div>
+                    <div style={{ display: "flex", flexDirection: "column", gap: "8px" }}>
+                      {slots.map((slot) => (
+                        <div key={slot.slotId} style={{
+                          padding: "10px 12px", background: C.white, borderRadius: "9px",
+                          border: `1px solid ${C.border}`,
+                          display: "flex",
+                          flexDirection: isMobile ? "column" : "row",
+                          justifyContent: "space-between",
+                          alignItems: isMobile ? "flex-start" : "center",
+                          gap: "8px",
+                        }}>
+                          <div style={{ minWidth: 0 }}>
+                            <div style={{ fontSize: "11px", fontWeight: 700, color: C.textMuted, marginBottom: "4px" }}>
+                              {slot.label}
+                              {slot.t1 && slot.t2 ? ` · ${slot.t1} vs ${slot.t2}` : ""}
+                            </div>
+                            <div style={{ display: "flex", alignItems: "center", gap: "8px", flexWrap: "wrap" }}>
+                              <span style={{ fontSize: "12px", color: C.textMuted, fontWeight: 600 }}>Pick:</span>
+                              {renderTeamPill(slot.pickedTeam, { isCorrect: slot.isCorrect, isWrong: slot.hasResult && Boolean(slot.pickedTeam) && !slot.isCorrect })}
+                            </div>
+                          </div>
+                          {renderResultBadge(slot)}
+                        </div>
+                      ))}
+                    </div>
+                  </div>
+                );
+              })}
+            </div>
+          )
+        )}
+      </div>
+    </div>
+  );
+}
+
+function Leaderboard({
+  currentUserId,
+  leagueId,
+  leagueName,
+  isAdmin,
+  resultsVersion,
+  stage1Locked = false,
+  stage2Locked = false,
+}) {
   const isMobile = useIsMobile();
   const [rows, setRows] = useState([]);
+  const [pickStore, setPickStore] = useState({ s1match: [], s1group: [], s2picks: [], results: [], standings: [], knockoutBracket: [] });
+  const [selectedPlayer, setSelectedPlayer] = useState(null);
   const [loading, setLoading] = useState(true);
 
   useEffect(() => {
@@ -1350,14 +1750,19 @@ function Leaderboard({ currentUserId, leagueId, leagueName, isAdmin, resultsVers
         ? (allProfiles || []).filter((p) => p.league_id === leagueId || p.is_admin)
         : (allProfiles || []);
 
+      const resultsList = freshResults || [];
+      const standingsList = freshStandings || [];
+      const koResults = resultsList.filter((r) => ["CSF", "CF", "CUP"].includes(r.stage));
+      const koBracket = buildKnockoutBracketSlots(koResults, standingsList);
+
       const board = profiles.map((p) => {
         const s1 = calcStage1Score(
           (s1match || []).filter((x) => x.user_id === p.id),
           (s1group || []).filter((x) => x.user_id === p.id),
-          freshResults || [],
-          freshStandings || []
+          resultsList,
+          standingsList
         );
-        const s2 = calcStage2Score((s2picks || []).filter((x) => x.user_id === p.id), freshResults || []);
+        const s2 = calcStage2Score((s2picks || []).filter((x) => x.user_id === p.id), resultsList);
         return {
           ...p,
           s1score: s1.score,
@@ -1377,10 +1782,32 @@ function Leaderboard({ currentUserId, leagueId, leagueName, isAdmin, resultsVers
         rank++;
       }
       setRows(board);
+      setPickStore({
+        s1match: s1match || [],
+        s1group: s1group || [],
+        s2picks: s2picks || [],
+        results: resultsList,
+        standings: standingsList,
+        knockoutBracket: koBracket,
+      });
       setLoading(false);
     }
     load();
   }, [leagueId, resultsVersion]);
+
+  const selectedLockedData = useMemo(() => {
+    if (!selectedPlayer) return null;
+    return getLockedUserPicks({
+      userMatchPicks: pickStore.s1match.filter((x) => x.user_id === selectedPlayer.id),
+      userGroupPicks: pickStore.s1group.filter((x) => x.user_id === selectedPlayer.id),
+      userStage2Picks: pickStore.s2picks.filter((x) => x.user_id === selectedPlayer.id),
+      matchResults: pickStore.results,
+      standings: pickStore.standings,
+      knockoutBracket: pickStore.knockoutBracket,
+      stage1Locked,
+      stage2Locked,
+    });
+  }, [selectedPlayer, pickStore, stage1Locked, stage2Locked]);
 
   if (loading) return <Spinner />;
   const me = rows.find((r) => r.id === currentUserId);
@@ -1418,9 +1845,12 @@ function Leaderboard({ currentUserId, leagueId, leagueName, isAdmin, resultsVers
       )}
 
       <div style={{ ...styles.card, borderTop: `4px solid ${C.navyMid}` }}>
-        <div style={{ ...styles.cardTitle, justifyContent: "space-between" }}>
+        <div style={{ ...styles.cardTitle, justifyContent: "space-between", marginBottom: "0.65rem" }}>
           <span>League Standings</span>
           <span style={{ fontSize: "12px", fontWeight: 600, color: C.textMuted }}>{rows.length} {rows.length === 1 ? "player" : "players"}</span>
+        </div>
+        <div style={{ fontSize: "12px", color: C.textMuted, marginBottom: "0.75rem" }}>
+          Click any player&apos;s row to view their locked picks.
         </div>
         <div style={{ overflowX: "auto", background: C.white, borderRadius: "10px", border: `1px solid ${C.border}` }}>
           <table style={{ width: "100%", borderCollapse: "collapse", fontSize: isMobile ? "12.5px" : "14px" }}>
@@ -1446,12 +1876,28 @@ function Leaderboard({ currentUserId, leagueId, leagueName, isAdmin, resultsVers
             </thead>
             <tbody>
               {rows.map((r) => (
-                <tr key={r.id} style={{ borderBottom: `1px solid ${C.border}`, background: r.id === currentUserId ? `${C.navy}18` : "transparent" }}>
+                <tr
+                  key={r.id}
+                  className="fsf-clickable-row"
+                  role="button"
+                  tabIndex={0}
+                  aria-label={`View ${r.display_name}'s locked picks`}
+                  title={`View ${r.display_name}'s locked picks`}
+                  onClick={() => setSelectedPlayer(r)}
+                  onKeyDown={(e) => {
+                    if (e.key === "Enter" || e.key === " ") {
+                      e.preventDefault();
+                      setSelectedPlayer(r);
+                    }
+                  }}
+                  style={{ borderBottom: `1px solid ${C.border}`, background: r.id === currentUserId ? `${C.navy}18` : "transparent" }}
+                >
                   <td style={{ padding: isMobile ? "9px 6px" : "10px", textAlign: "center", fontWeight: 700, whiteSpace: "nowrap" }}>
                     {r.rank === 1 ? "🥇" : r.rank === 2 ? "🥈" : r.rank === 3 ? "🥉" : `#${r.rank}`}
                   </td>
                   <td style={{ padding: isMobile ? "9px 6px" : "10px", fontWeight: r.id === currentUserId ? 700 : 500 }}>
-                    {r.display_name} {r.id === currentUserId && <span style={{ fontSize: "11px", color: C.navy }}>(you)</span>}
+                    {r.display_name}
+                    {r.id === currentUserId && <span style={{ fontSize: "11px", color: C.navy, marginLeft: "4px" }}>(you)</span>}
                   </td>
                   <td style={{ padding: isMobile ? "9px 6px" : "10px", textAlign: "center" }}>{r.s1score}</td>
                   <td style={{ padding: isMobile ? "9px 6px" : "10px", textAlign: "center" }}>{r.s2score}</td>
@@ -1463,6 +1909,15 @@ function Leaderboard({ currentUserId, leagueId, leagueName, isAdmin, resultsVers
           </table>
         </div>
       </div>
+
+      {selectedPlayer && selectedLockedData && (
+        <PlayerPicksModal
+          player={selectedPlayer}
+          isSelf={selectedPlayer.id === currentUserId}
+          lockedData={selectedLockedData}
+          onClose={() => setSelectedPlayer(null)}
+        />
+      )}
     </div>
   );
 }
@@ -1690,12 +2145,236 @@ function ResultsPage({ matchResultsCache = [], standingsCache = [], koResultsCac
   );
 }
 
-function Insights({ stage1Locked, stage2Locked }) {
+function InsightsMatchModal({ modalData, currentUserId, onClose }) {
+  const isMobile = useIsMobile();
+
+  useEffect(() => {
+    function handleKey(e) {
+      if (e.key === "Escape") onClose();
+    }
+    window.addEventListener("keydown", handleKey);
+    return () => window.removeEventListener("keydown", handleKey);
+  }, [onClose]);
+
+  if (!modalData) return null;
+  const { category, title, breakdown } = modalData;
+  const { totalPicks, teams, noPickPlayers } = breakdown;
+
+  return (
+    <div
+      onClick={onClose}
+      style={{
+        position: "fixed",
+        inset: 0,
+        zIndex: 320,
+        background: "rgba(0,0,0,0.56)",
+        display: "flex",
+        alignItems: "center",
+        justifyContent: "center",
+        padding: isMobile ? "10px" : "20px",
+      }}
+    >
+      <div
+        role="dialog"
+        aria-modal="true"
+        aria-label={`${title} pick breakdown`}
+        onClick={(e) => e.stopPropagation()}
+        style={{
+          width: "100%",
+          maxWidth: "600px",
+          maxHeight: "88vh",
+          overflowY: "auto",
+          background: C.bg,
+          borderRadius: "16px",
+          boxShadow: "0 20px 60px rgba(0,0,0,0.32)",
+          border: `1px solid ${C.cardBorder || C.border}`,
+        }}
+      >
+        <div style={{
+          background: `linear-gradient(135deg, ${C.navyMid} 0%, #2d2d2d 60%, ${C.navy} 100%)`,
+          padding: isMobile ? "1rem 1rem 0.95rem" : "1.2rem 1.35rem",
+          color: C.white,
+          position: "sticky",
+          top: 0,
+          zIndex: 10,
+          display: "flex",
+          alignItems: "flex-start",
+          justifyContent: "space-between",
+          gap: "12px",
+        }}>
+          <div style={{ minWidth: 0, flex: 1 }}>
+            <div style={{ display: "flex", alignItems: "center", gap: "8px", marginBottom: "6px", flexWrap: "wrap" }}>
+              <span style={{
+                fontSize: "10.5px", fontWeight: 800, letterSpacing: "0.08em", textTransform: "uppercase",
+                color: C.navy, background: "rgba(255,255,255,0.12)", padding: "3px 9px", borderRadius: "999px",
+              }}>
+                {category}
+              </span>
+              <span style={{ fontSize: "11.5px", color: "rgba(255,255,255,0.78)", fontWeight: 600 }}>
+                {totalPicks} {totalPicks === 1 ? "pick" : "picks"}
+              </span>
+            </div>
+            <div style={{
+              fontSize: isMobile ? "1.08rem" : "1.25rem",
+              fontWeight: 800,
+              fontFamily: C.fontSerif ? "'Georgia','Times New Roman',serif" : "inherit",
+              fontStyle: C.fontSerif ? "italic" : "normal",
+              lineHeight: 1.25,
+            }}>
+              {title}
+            </div>
+          </div>
+          <button
+            type="button"
+            onClick={onClose}
+            aria-label="Close modal"
+            style={{
+              width: "34px",
+              height: "34px",
+              borderRadius: "10px",
+              border: "1px solid rgba(255,255,255,0.22)",
+              background: "rgba(255,255,255,0.10)",
+              color: C.white,
+              cursor: "pointer",
+              display: "flex",
+              alignItems: "center",
+              justifyContent: "center",
+              flexShrink: 0,
+            }}
+          >
+            <X size={18} />
+          </button>
+        </div>
+
+        <div style={{ padding: isMobile ? "0.9rem" : "1.15rem 1.3rem 1.3rem", display: "flex", flexDirection: "column", gap: "10px" }}>
+          {teams.length === 0 ? (
+            <div style={{
+              padding: "1.6rem 1rem",
+              textAlign: "center",
+              borderRadius: "12px",
+              background: C.cardBg || C.white,
+              border: `1px solid ${C.cardBorder || C.border}`,
+              color: C.textMuted,
+              fontSize: "13.5px",
+            }}>
+              No picks recorded for this matchup yet.
+            </div>
+          ) : (
+            teams.map(({ team, count, pct, players }) => {
+              const meta = TEAM_META[team];
+              const accent = meta?.border || C.navy;
+              return (
+                <div
+                  key={team}
+                  style={{
+                    borderRadius: "12px",
+                    background: C.cardBg || C.white,
+                    border: `1px solid ${C.cardBorder || C.border}`,
+                    borderLeft: `4px solid ${accent}`,
+                    padding: isMobile ? "11px 12px" : "12px 14px",
+                  }}
+                >
+                  <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: "8px", marginBottom: "7px", flexWrap: "wrap" }}>
+                    <div style={{ display: "flex", alignItems: "center", gap: "7px", minWidth: 0 }}>
+                      {meta?.seed && (
+                        <span style={{
+                          fontSize: "10px", fontWeight: 800, padding: "2px 6px", borderRadius: "4px",
+                          background: "#1a1a1a", color: "#fff", flexShrink: 0,
+                        }}>
+                          #{meta.seed}
+                        </span>
+                      )}
+                      <span style={{ fontSize: "14.5px", fontWeight: 800, color: C.text }}>{team}</span>
+                    </div>
+                    <span style={{
+                      fontSize: "11.5px",
+                      fontWeight: 800,
+                      color: C.text,
+                      background: C.white,
+                      border: `1px solid ${C.border}`,
+                      borderRadius: "999px",
+                      padding: "2px 9px",
+                      whiteSpace: "nowrap",
+                    }}>
+                      {count} {count === 1 ? "player" : "players"} · {pct}%
+                    </span>
+                  </div>
+
+                  <div style={{ width: "100%", height: "6px", background: C.border, borderRadius: "4px", overflow: "hidden", marginBottom: "10px" }}>
+                    <div style={{ width: `${pct}%`, height: "100%", background: accent, borderRadius: "4px" }} />
+                  </div>
+
+                  <div style={{ display: "flex", flexWrap: "wrap", gap: "6px" }}>
+                    {players.map((pl) => {
+                      const isMe = Boolean(currentUserId && pl.userId === currentUserId);
+                      return (
+                        <span
+                          key={pl.userId || pl.displayName}
+                          style={{
+                            display: "inline-flex",
+                            alignItems: "center",
+                            gap: "5px",
+                            padding: "4px 10px",
+                            borderRadius: "8px",
+                            fontSize: "12.5px",
+                            fontWeight: isMe ? 700 : 600,
+                            color: C.text,
+                            background: isMe ? `${C.navy}22` : C.white,
+                            border: `1px solid ${isMe ? C.navy : C.border}`,
+                          }}
+                        >
+                          <span>{pl.displayName}</span>
+                          {isMe && <span style={{ fontSize: "10.5px", color: C.navy, fontWeight: 800 }}>(you)</span>}
+                          {pl.detail && (
+                            <span style={{
+                              fontSize: "10.5px",
+                              fontWeight: 700,
+                              color: C.textMuted,
+                              background: "#f3f4f6",
+                              padding: "1px 5px",
+                              borderRadius: "4px",
+                            }}>
+                              {pl.detail}
+                            </span>
+                          )}
+                        </span>
+                      );
+                    })}
+                  </div>
+                </div>
+              );
+            })
+          )}
+
+          {noPickPlayers.length > 0 && (
+            <div style={{
+              marginTop: "2px",
+              padding: "9px 12px",
+              borderRadius: "10px",
+              background: C.white,
+              border: `1px dashed ${C.border}`,
+              fontSize: "12px",
+              color: C.textMuted,
+              lineHeight: 1.45,
+            }}>
+              <strong style={{ color: C.text }}>No pick submitted ({noPickPlayers.length}):</strong>{" "}
+              {noPickPlayers.map((p) => p.displayName).join(", ")}
+            </div>
+          )}
+        </div>
+      </div>
+    </div>
+  );
+}
+
+function Insights({ stage1Locked, stage2Locked, leagueId, currentUserId }) {
   const isMobile = useIsMobile();
   const [activeTab, setActiveTab] = useState(stage2Locked ? "stage2" : "stage1");
+  const [profiles, setProfiles] = useState([]);
   const [groupPicks, setGroupPicks] = useState([]);
   const [wcPicks, setWcPicks] = useState([]);
   const [s2Picks, setS2Picks] = useState([]);
+  const [selectedMatch, setSelectedMatch] = useState(null);
   const [loading, setLoading] = useState(false);
 
   useEffect(() => {
@@ -1707,22 +2386,28 @@ function Insights({ stage1Locked, stage2Locked }) {
     let cancelled = false;
     async function load() {
       setLoading(true);
-      const tasks = [];
+      const tasks = [
+        supabase.from("profiles").select("id, display_name, is_admin, league_id"),
+      ];
       if (stage1Locked) {
         tasks.push(
-          supabase.from("stage1_group_picks").select("group_code,first_place,second_place"),
-          supabase.from("stage1_match_picks").select("match_id,pick").in("match_id", ["WC_E", "WC_W"])
+          supabase.from("stage1_group_picks").select("user_id,group_code,first_place,second_place"),
+          supabase.from("stage1_match_picks").select("user_id,match_id,pick").in("match_id", ["WC_E", "WC_W"])
         );
       } else {
         tasks.push(Promise.resolve({ data: [] }), Promise.resolve({ data: [] }));
       }
       if (stage2Locked) {
-        tasks.push(supabase.from("stage2_picks").select("slot_id,round,picked_team"));
+        tasks.push(supabase.from("stage2_picks").select("user_id,slot_id,round,picked_team"));
       } else {
         tasks.push(Promise.resolve({ data: [] }));
       }
-      const [{ data: gp }, { data: wcp }, { data: s2 }] = await Promise.all(tasks);
+      const [{ data: allProfiles }, { data: gp }, { data: wcp }, { data: s2 }] = await Promise.all(tasks);
       if (cancelled) return;
+      const leagueProfiles = leagueId
+        ? (allProfiles || []).filter((p) => p.league_id === leagueId || p.is_admin)
+        : (allProfiles || []);
+      setProfiles(leagueProfiles);
       setGroupPicks(gp || []);
       setWcPicks(wcp || []);
       setS2Picks(s2 || []);
@@ -1730,7 +2415,7 @@ function Insights({ stage1Locked, stage2Locked }) {
     }
     load();
     return () => { cancelled = true; };
-  }, [stage1Locked, stage2Locked]);
+  }, [stage1Locked, stage2Locked, leagueId]);
 
   if (!stage1Locked && !stage2Locked) {
     return (
@@ -1757,20 +2442,18 @@ function Insights({ stage1Locked, stage2Locked }) {
     );
   }
 
-  function renderBarRows(counts, total) {
-    const entries = Object.entries(counts).sort((a, b) => b[1] - a[1] || a[0].localeCompare(b[0]));
-    if (entries.length === 0) {
+  function renderBreakdownBars(breakdown) {
+    if (!breakdown || breakdown.teams.length === 0) {
       return <div style={{ fontSize: "12px", color: C.textMuted, fontStyle: "italic" }}>No picks recorded yet.</div>;
     }
-    return entries.map(([team, cnt]) => {
-      const pct = total ? Math.round((cnt / total) * 100) : 0;
+    return breakdown.teams.map(({ team, count, pct }) => {
       const barColor = TEAM_META[team]?.border || C.navy;
       if (isMobile) {
         return (
           <div key={team} style={{ marginBottom: "8px" }}>
             <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", fontSize: "12.5px", marginBottom: "4px", gap: "8px" }}>
               <span style={{ fontWeight: 600, overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap", minWidth: 0 }}>{team}</span>
-              <span style={{ fontWeight: 700, fontSize: "12px", color: C.text, flexShrink: 0 }}>{cnt} ({pct}%)</span>
+              <span style={{ fontWeight: 700, fontSize: "12px", color: C.text, flexShrink: 0 }}>{count} ({pct}%)</span>
             </div>
             <div style={{ width: "100%", height: "8px", background: C.border, borderRadius: "5px", overflow: "hidden" }}>
               <div style={{ width: `${pct}%`, height: "100%", background: barColor, borderRadius: "5px" }} />
@@ -1785,16 +2468,39 @@ function Insights({ stage1Locked, stage2Locked }) {
             <div style={{ width: `${pct}%`, height: "100%", background: barColor, borderRadius: "5px" }} />
           </div>
           <span style={{ fontWeight: 700, minWidth: "70px", textAlign: "right", fontSize: "12px", color: C.text }}>
-            {cnt} ({pct}%)
+            {count} ({pct}%)
           </span>
         </div>
       );
     });
   }
 
-  const cupPicks = s2Picks.filter((p) => p.slot_id === "CUP_1" && p.picked_team);
-  const cupCounts = {};
-  cupPicks.forEach((p) => { cupCounts[p.picked_team] = (cupCounts[p.picked_team] || 0) + 1; });
+  function openBreakdown(category, title, breakdown) {
+    setSelectedMatch({ category, title, breakdown });
+  }
+
+  function makeClickableProps(category, title, breakdown) {
+    return {
+      className: "fsf-clickable-card",
+      role: "button",
+      tabIndex: 0,
+      "aria-label": `View player picks for ${title}`,
+      title: `Click to see who picked each team in ${title}`,
+      onClick: () => openBreakdown(category, title, breakdown),
+      onKeyDown: (e) => {
+        if (e.key === "Enter" || e.key === " ") {
+          e.preventDefault();
+          openBreakdown(category, title, breakdown);
+        }
+      },
+    };
+  }
+
+  const cupBreakdown = groupPicksByTeam({
+    picks: s2Picks.filter((p) => p.slot_id === "CUP_1"),
+    profiles,
+    resolvePick: (p) => (p.picked_team ? { team: p.picked_team } : null),
+  });
 
   return (
     <div style={styles.container}>
@@ -1805,7 +2511,7 @@ function Insights({ stage1Locked, stage2Locked }) {
         subtitle="Compare league-wide pick distribution across Play-In / Conf QF series and the Final 8 Bracket."
       />
 
-      <div style={{ display: "flex", gap: "8px", marginBottom: "1.25rem", flexWrap: "wrap" }}>
+      <div style={{ display: "flex", gap: "8px", marginBottom: "0.75rem", flexWrap: "wrap" }}>
         <button style={styles.tab(activeTab === "stage1")} onClick={() => setActiveTab("stage1")}>
           Play-In / Conf QF Insights
         </button>
@@ -1813,6 +2519,12 @@ function Insights({ stage1Locked, stage2Locked }) {
           Final 8 Bracket Insights {!stage2Locked ? "🔒" : ""}
         </button>
       </div>
+
+      {((activeTab === "stage1" && stage1Locked) || (activeTab === "stage2" && stage2Locked)) && !loading && (
+        <div style={{ fontSize: "12px", color: C.textMuted, marginBottom: "0.9rem" }}>
+          Click any matchup to see who picked each team.
+        </div>
+      )}
 
       {loading ? <Spinner /> : activeTab === "stage2" ? (
         !stage2Locked ? (
@@ -1830,12 +2542,18 @@ function Insights({ stage1Locked, stage2Locked }) {
           </div>
         ) : (
           <>
-            <div style={{ ...styles.card, borderTop: `4px solid #d97706` }}>
-              <div style={styles.cardTitle}>
-                <span>MLS Cup Champion Consensus</span>
-                <span style={styles.badge(C.white, "#d97706")}>{cupPicks.length} picks</span>
+            <div
+              {...makeClickableProps("MLS Cup Champion", "MLS Cup Champion Consensus", cupBreakdown)}
+              style={{ ...styles.card, borderTop: `4px solid #d97706` }}
+            >
+              <div style={{ ...styles.cardTitle, justifyContent: "space-between" }}>
+                <div style={{ display: "flex", alignItems: "center", gap: "8px", flexWrap: "wrap" }}>
+                  <span>MLS Cup Champion Consensus</span>
+                  <span style={styles.badge(C.white, "#d97706")}>{cupBreakdown.totalPicks} picks</span>
+                </div>
+                <ChevronRight size={17} color={C.textMuted} style={{ flexShrink: 0 }} />
               </div>
-              {renderBarRows(cupCounts, cupPicks.length)}
+              {renderBreakdownBars(cupBreakdown)}
             </div>
 
             {KNOCKOUT_ROUNDS.map(({ round, label, slots }) => {
@@ -1846,13 +2564,23 @@ function Insights({ stage1Locked, stage2Locked }) {
                   <div style={{ display: "flex", flexDirection: "column", gap: "10px" }}>
                     {Array.from({ length: slots }, (_, i) => {
                       const slotId = `${round}_${i + 1}`;
-                      const slotPicks = s2Picks.filter((p) => p.slot_id === slotId && p.picked_team);
-                      const counts = {};
-                      slotPicks.forEach((p) => { counts[p.picked_team] = (counts[p.picked_team] || 0) + 1; });
+                      const slotTitle = SLOT_LABELS[slotId];
+                      const breakdown = groupPicksByTeam({
+                        picks: s2Picks.filter((p) => p.slot_id === slotId),
+                        profiles,
+                        resolvePick: (p) => (p.picked_team ? { team: p.picked_team } : null),
+                      });
                       return (
-                        <div key={slotId} style={{ padding: "10px 12px", borderRadius: "9px", background: C.white, border: `1px solid ${C.border}`, boxShadow: "0 1px 3px rgba(0,0,0,0.03)" }}>
-                          <div style={{ fontSize: "13px", fontWeight: 700, marginBottom: "6px" }}>{SLOT_LABELS[slotId]}</div>
-                          {renderBarRows(counts, slotPicks.length)}
+                        <div
+                          key={slotId}
+                          {...makeClickableProps(label, slotTitle, breakdown)}
+                          style={{ padding: "10px 12px", borderRadius: "9px", background: C.white, border: `1px solid ${C.border}`, boxShadow: "0 1px 3px rgba(0,0,0,0.03)" }}
+                        >
+                          <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: "8px", marginBottom: "6px" }}>
+                            <span style={{ fontSize: "13px", fontWeight: 700 }}>{slotTitle}</span>
+                            <ChevronRight size={15} color={C.textMuted} style={{ flexShrink: 0 }} />
+                          </div>
+                          {renderBreakdownBars(breakdown)}
                         </div>
                       );
                     })}
@@ -1880,16 +2608,26 @@ function Insights({ stage1Locked, stage2Locked }) {
             <div style={{ display: "flex", flexDirection: "column", gap: "10px" }}>
               {["WC_E", "WC_W"].map((wcId) => {
                 const wc = WILD_CARDS[wcId];
-                const matchP = wcPicks.filter((p) => p.match_id === wcId && p.pick);
-                const counts = {};
-                matchP.forEach((p) => {
-                  const team = p.pick === "team1" ? wc.seed8 : wc.seed9;
-                  counts[team] = (counts[team] || 0) + 1;
+                const title = SERIES_LABELS[wcId];
+                const breakdown = groupPicksByTeam({
+                  picks: wcPicks.filter((p) => p.match_id === wcId),
+                  profiles,
+                  resolvePick: (p) => {
+                    if (!p.pick) return null;
+                    return { team: p.pick === "team1" ? wc.seed8 : wc.seed9 };
+                  },
                 });
                 return (
-                  <div key={wcId} style={{ padding: "10px 12px", borderRadius: "9px", background: C.white, border: `1px solid ${C.border}`, boxShadow: "0 1px 3px rgba(0,0,0,0.03)" }}>
-                    <div style={{ fontSize: "13px", fontWeight: 700, marginBottom: "6px" }}>{SERIES_LABELS[wcId]}</div>
-                    {renderBarRows(counts, matchP.length)}
+                  <div
+                    key={wcId}
+                    {...makeClickableProps("Wild Card Play-In", title, breakdown)}
+                    style={{ padding: "10px 12px", borderRadius: "9px", background: C.white, border: `1px solid ${C.border}`, boxShadow: "0 1px 3px rgba(0,0,0,0.03)" }}
+                  >
+                    <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: "8px", marginBottom: "6px" }}>
+                      <span style={{ fontSize: "13px", fontWeight: 700 }}>{title}</span>
+                      <ChevronRight size={15} color={C.textMuted} style={{ flexShrink: 0 }} />
+                    </div>
+                    {renderBreakdownBars(breakdown)}
                   </div>
                 );
               })}
@@ -1900,19 +2638,37 @@ function Insights({ stage1Locked, stage2Locked }) {
             <div style={styles.cardTitle}>Round One Series Winner Consensus</div>
             <div style={{ display: "flex", flexDirection: "column", gap: "10px" }}>
               {Object.keys(GROUPS).map((sId) => {
-                const sPicks = groupPicks.filter((p) => p.group_code === sId && p.first_place);
-                const counts = {};
-                sPicks.forEach((p) => { counts[p.first_place] = (counts[p.first_place] || 0) + 1; });
+                const title = SERIES_LABELS[sId];
+                const breakdown = groupPicksByTeam({
+                  picks: groupPicks.filter((p) => p.group_code === sId),
+                  profiles,
+                  resolvePick: (p) => (p.first_place ? { team: p.first_place, detail: p.second_place || null } : null),
+                });
                 return (
-                  <div key={sId} style={{ padding: "10px 12px", borderRadius: "9px", background: C.white, border: `1px solid ${C.border}`, boxShadow: "0 1px 3px rgba(0,0,0,0.03)" }}>
-                    <div style={{ fontSize: "13px", fontWeight: 700, marginBottom: "6px" }}>{SERIES_LABELS[sId]}</div>
-                    {renderBarRows(counts, sPicks.length)}
+                  <div
+                    key={sId}
+                    {...makeClickableProps("Round One Series", title, breakdown)}
+                    style={{ padding: "10px 12px", borderRadius: "9px", background: C.white, border: `1px solid ${C.border}`, boxShadow: "0 1px 3px rgba(0,0,0,0.03)" }}
+                  >
+                    <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: "8px", marginBottom: "6px" }}>
+                      <span style={{ fontSize: "13px", fontWeight: 700 }}>{title}</span>
+                      <ChevronRight size={15} color={C.textMuted} style={{ flexShrink: 0 }} />
+                    </div>
+                    {renderBreakdownBars(breakdown)}
                   </div>
                 );
               })}
             </div>
           </div>
         </>
+      )}
+
+      {selectedMatch && (
+        <InsightsMatchModal
+          modalData={selectedMatch}
+          currentUserId={currentUserId}
+          onClose={() => setSelectedMatch(null)}
+        />
       )}
     </div>
   );
@@ -3116,14 +3872,29 @@ export default function App() {
               </div>
             </div>
           </div>
-          <Leaderboard currentUserId={session.user.id} leagueId={leagueId} leagueName={leagueName} isAdmin={isAdmin} resultsVersion={resultsVersion} />
+          <Leaderboard
+            currentUserId={session.user.id}
+            leagueId={leagueId}
+            leagueName={leagueName}
+            isAdmin={isAdmin}
+            resultsVersion={resultsVersion}
+            stage1Locked={stage1Locked}
+            stage2Locked={stage2Locked}
+          />
         </>
       )}
 
       {page === "stage1" && <Stage1Picks userId={session.user.id} locked={stage1Locked} matchResultsCache={globalMatchResults} standingsCache={globalStandings} />}
       {page === "stage2" && <Stage2Picks userId={session.user.id} locked={stage2Locked} stage2Open={stage2Open} knockoutBracket={knockoutBracket} koResultsCache={globalKoResults} />}
       {page === "results" && <ResultsPage matchResultsCache={globalMatchResults} standingsCache={globalStandings} koResultsCache={globalKoResults} />}
-      {page === "insights" && <Insights stage1Locked={stage1Locked} stage2Locked={stage2Locked} />}
+      {page === "insights" && (
+        <Insights
+          stage1Locked={stage1Locked}
+          stage2Locked={stage2Locked}
+          leagueId={leagueId}
+          currentUserId={session.user.id}
+        />
+      )}
       {page === "guide" && <UserGuide />}
 
       {showAdmin && (

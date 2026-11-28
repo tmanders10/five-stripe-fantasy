@@ -466,3 +466,283 @@ export function calcUserPickProgress({ userMatchPicks = [], userGroupPicks = [],
   };
 }
 
+// ── 6. LOCKED PICKS INSPECTOR (LEADERBOARD DRILL-DOWN) ───────────────────────
+export function getLockedUserPicks({
+  userMatchPicks = [],
+  userGroupPicks = [],
+  userStage2Picks = [],
+  matchResults = [],
+  standings = [],
+  knockoutBracket = null,
+  stage1Locked = false,
+  stage2Locked = false,
+} = {}) {
+  const matchPickMap = {};
+  (userMatchPicks || []).forEach((p) => {
+    if (p?.match_id && p?.pick) matchPickMap[p.match_id] = p.pick;
+  });
+
+  const groupPickMap = {};
+  (userGroupPicks || []).forEach((p) => {
+    if (p?.group_code) groupPickMap[p.group_code] = p;
+  });
+
+  const s2PickMap = {};
+  (userStage2Picks || []).forEach((p) => {
+    if (p?.slot_id && p?.picked_team) s2PickMap[p.slot_id] = p.picked_team;
+  });
+
+  const mrMap = {};
+  const koMap = {};
+  (matchResults || []).forEach((r) => {
+    if (!r?.match_id) return;
+    if (["CSF", "CF", "CUP"].includes(r.stage)) koMap[r.match_id] = r;
+    else mrMap[r.match_id] = r;
+  });
+
+  const stMap = {};
+  (standings || []).forEach((s) => {
+    if (s?.group_code) stMap[s.group_code] = s;
+  });
+
+  const effectiveBracket = knockoutBracket || buildKnockoutBracketSlots(Object.values(koMap), standings);
+
+  // Only pass the user's Wild Card picks into team resolution if the WC match itself is locked
+  const visibleMatchPicks = {};
+  for (const [mId, val] of Object.entries(matchPickMap)) {
+    if (stage1Locked || Boolean(mrMap[mId]?.result)) {
+      visibleMatchPicks[mId] = val;
+    }
+  }
+
+  // Stage 1 — Wild Cards
+  const wildCards = [];
+  for (const wcId of Object.keys(WILD_CARDS)) {
+    const m = ALL_GROUP_MATCHES.find((x) => x.matchId === wcId);
+    if (!m) continue;
+    const res = mrMap[wcId];
+    const hasResult = Boolean(res?.result);
+    if (!stage1Locked && !hasResult) continue;
+
+    const [t1, t2] = getResolvedMatchTeams(m, visibleMatchPicks, mrMap);
+    const pickOpt = matchPickMap[wcId] || null;
+    const pickedTeam = pickOpt === "team1" ? t1 : pickOpt === "team2" ? t2 : null;
+    const actualWinner = hasResult ? (res.result === "team1" ? t1 : t2) : null;
+    const isCorrect = hasResult && Boolean(pickOpt) && pickOpt === res.result;
+
+    wildCards.push({
+      matchId: wcId,
+      label: SERIES_LABELS[wcId],
+      date: m.date,
+      time: m.time,
+      t1,
+      t2,
+      pickOpt,
+      pickedTeam,
+      actualOpt: hasResult ? res.result : null,
+      actualWinner,
+      hasResult,
+      isCorrect,
+      ptsEarned: isCorrect ? SCORING_RULES.STAGE1.WILD_CARD_WIN : 0,
+    });
+  }
+
+  // Stage 1 — Round One Best-of-3 Series
+  const series = [];
+  for (const sId of Object.keys(GROUPS)) {
+    const actualSt = stMap[sId];
+    const hasSeriesResult = Boolean(actualSt?.first_place);
+    const seriesLocked = Boolean(stage1Locked || hasSeriesResult);
+
+    const sMatches = ALL_GROUP_MATCHES
+      .filter((m) => m.group === sId)
+      .sort((a, b) => a.gameNum - b.gameNum);
+
+    const games = [];
+    for (const m of sMatches) {
+      const res = mrMap[m.matchId];
+      const hasResult = Boolean(res?.result);
+      if (!stage1Locked && !hasResult) continue;
+
+      const skippedSweep =
+        m.gameNum === 3 &&
+        !hasResult &&
+        isSeriesSweep(sId, visibleMatchPicks);
+
+      const [t1, t2] = getResolvedMatchTeams(m, visibleMatchPicks, mrMap);
+      const pickOpt = skippedSweep ? null : (matchPickMap[m.matchId] || null);
+      const pickedTeam = pickOpt === "team1" ? t1 : pickOpt === "team2" ? t2 : null;
+      const actualWinner = hasResult ? (res.result === "team1" ? t1 : t2) : null;
+      const isCorrect = hasResult && Boolean(pickOpt) && pickOpt === res.result;
+
+      games.push({
+        matchId: m.matchId,
+        gameNum: m.gameNum,
+        date: m.date,
+        time: m.time,
+        t1,
+        t2,
+        pickOpt,
+        pickedTeam,
+        actualOpt: hasResult ? res.result : null,
+        actualWinner,
+        hasResult,
+        isCorrect,
+        ptsEarned: isCorrect ? SCORING_RULES.STAGE1.ROUND1_GAME_WIN : 0,
+        skippedSweep,
+      });
+    }
+
+    if (!seriesLocked && games.length === 0) continue;
+
+    const gp = groupPickMap[sId];
+    const predictedWinner = seriesLocked ? (gp?.first_place || null) : null;
+    const predictedLength = seriesLocked ? (gp?.second_place || null) : null;
+    const winnerCorrect = Boolean(hasSeriesResult && predictedWinner && predictedWinner === actualSt.first_place);
+    const lengthCorrect = Boolean(winnerCorrect && predictedLength && predictedLength === actualSt.second_place);
+    const seriesPtsEarned =
+      (winnerCorrect ? SCORING_RULES.STAGE1.SERIES_WINNER : 0) +
+      (lengthCorrect ? SCORING_RULES.STAGE1.EXACT_SERIES_LENGTH : 0);
+
+    series.push({
+      seriesId: sId,
+      conf: sId.startsWith("E_") ? "EAST" : "WEST",
+      label: SERIES_LABELS[sId],
+      seriesLocked,
+      predictedWinner,
+      predictedLength,
+      actualWinner: hasSeriesResult ? actualSt.first_place : null,
+      actualLength: hasSeriesResult ? actualSt.second_place : null,
+      hasSeriesResult,
+      winnerCorrect,
+      lengthCorrect,
+      seriesPtsEarned,
+      games,
+    });
+  }
+
+  // Stage 2 — Final 8 Knockout Bracket
+  const visibleS2Picks = {};
+  for (const [slotId, team] of Object.entries(s2PickMap)) {
+    if (stage2Locked || Boolean(koMap[slotId]?.result)) {
+      visibleS2Picks[slotId] = team;
+    }
+  }
+
+  const rounds = [];
+  for (const { round, label, points, slots } of KNOCKOUT_ROUNDS) {
+    const lockedSlots = [];
+    for (let i = 1; i <= slots; i++) {
+      const slotId = `${round}_${i}`;
+      const koRes = koMap[slotId];
+      const hasResult = Boolean(koRes?.result);
+      if (!stage2Locked && !hasResult) continue;
+
+      const state = getStage2SlotDisplayState(slotId, visibleS2Picks, koMap, effectiveBracket, stage2Locked);
+      const pickedTeam = visibleS2Picks[slotId] || null;
+      const isCorrect = Boolean(hasResult && pickedTeam && state.actualWinner === pickedTeam);
+
+      lockedSlots.push({
+        slotId,
+        round,
+        label: SLOT_LABELS[slotId] || `${round} Match ${i}`,
+        points,
+        t1: state.t1 || koRes?.team1 || "",
+        t2: state.t2 || koRes?.team2 || "",
+        pickedTeam,
+        hasResult,
+        actualWinner: state.actualWinner,
+        actualT1: koRes?.team1 || "",
+        actualT2: koRes?.team2 || "",
+        isCorrect,
+        ptsEarned: isCorrect ? points : 0,
+      });
+    }
+    if (lockedSlots.length > 0) {
+      rounds.push({ round, label, points, slots: lockedSlots });
+    }
+  }
+
+  const stage1HasAny = wildCards.length > 0 || series.length > 0;
+  const stage2HasAny = rounds.length > 0;
+
+  return {
+    stage1: {
+      stageLocked: Boolean(stage1Locked),
+      wildCards,
+      series,
+      hasAnyLocked: stage1HasAny,
+    },
+    stage2: {
+      stageLocked: Boolean(stage2Locked),
+      rounds,
+      hasAnyLocked: stage2HasAny,
+    },
+    hasAnyLocked: stage1HasAny || stage2HasAny,
+  };
+}
+
+/**
+ * Groups league picks for a single match/series/knockout slot by picked team,
+ * listing which players picked each team and which league players have no pick.
+ *
+ * @param {object} params
+ * @param {Array} params.picks - Raw pick records containing `user_id`
+ * @param {Array} params.profiles - League profiles `[{ id, display_name }]`
+ * @param {Function} params.resolvePick - `(row) => ({ team, detail? } | null)`
+ */
+export function groupPicksByTeam({ picks = [], profiles = [], resolvePick }) {
+  const profileMap = new Map();
+  for (const prof of profiles) {
+    if (prof?.id) profileMap.set(prof.id, prof.display_name || "Player");
+  }
+  const hasRoster = profileMap.size > 0;
+
+  const byTeam = new Map();
+  const pickedUserIds = new Set();
+
+  for (const row of picks) {
+    if (!row) continue;
+    const uid = row.user_id;
+    if (hasRoster && (!uid || !profileMap.has(uid))) continue;
+    if (uid && pickedUserIds.has(uid)) continue;
+
+    const resolved = resolvePick ? resolvePick(row) : null;
+    if (!resolved || !resolved.team) continue;
+
+    if (uid) pickedUserIds.add(uid);
+    const displayName = (uid && profileMap.get(uid)) || "Player";
+    if (!byTeam.has(resolved.team)) byTeam.set(resolved.team, []);
+    byTeam.get(resolved.team).push({
+      userId: uid || null,
+      displayName,
+      detail: resolved.detail || null,
+    });
+  }
+
+  let totalPicks = 0;
+  for (const list of byTeam.values()) totalPicks += list.length;
+
+  const teams = Array.from(byTeam.entries())
+    .map(([team, players]) => {
+      players.sort((a, b) => a.displayName.localeCompare(b.displayName, undefined, { sensitivity: "base" }));
+      return {
+        team,
+        count: players.length,
+        pct: totalPicks ? Math.round((players.length / totalPicks) * 100) : 0,
+        players,
+      };
+    })
+    .sort((a, b) => b.count - a.count || a.team.localeCompare(b.team));
+
+  const noPickPlayers = hasRoster
+    ? profiles
+        .filter((prof) => prof?.id && !pickedUserIds.has(prof.id))
+        .map((prof) => ({ userId: prof.id, displayName: prof.display_name || "Player" }))
+        .sort((a, b) => a.displayName.localeCompare(b.displayName, undefined, { sensitivity: "base" }))
+    : [];
+
+  return { totalPicks, teams, noPickPlayers };
+}
+
+
